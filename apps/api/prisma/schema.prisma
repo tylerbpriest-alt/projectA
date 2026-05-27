@@ -1,0 +1,299 @@
+// CrisisComms — PostgreSQL schema (Prisma)
+// -----------------------------------------------------------------------------
+// Payments: No processor yet. Plan assignment is manual / in-app until Stripe
+// is integrated. Hook points:
+//   - Company.planId + effective limits on signup and plan change (checkout)
+//   - Webhook handler to sync subscription status + limits from Stripe
+//   - Enforcement jobs / middleware reading Company.effective* limits
+// Use Stripe for subscriptions, tiers, and metered limits when you add billing.
+// -----------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --- Auth (Clerk or Supabase) ------------------------------------------------
+// Store a stable link to the identity provider user. Wire either Clerk's
+// `sub` or Supabase `user.id` into `externalAuthId` (unique).
+
+model User {
+  id              String   @id @default(cuid())
+  externalAuthId  String   @unique // Clerk user ID or Supabase auth user UUID
+  email           String
+  name            String?
+  imageUrl        String?
+  /// Platform owner (single logical super admin — enforce in app layer).
+  isSuperAdmin    Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  memberships          CompanyMembership[]
+  approvalsRecorded    ActionStepApproval[] @relation("ApprovalRecordedBy")
+  invitationsSent      Invitation[]         @relation("InvitationInvitedBy")
+}
+
+// --- Plans (editable by Super Admin; new signups use current row values) -------
+
+model Plan {
+  id             String   @id @default(cuid())
+  slug           PlanSlug @unique
+  displayName    String
+  /// Price in minor units (cents); display-only until Stripe Checkout.
+  priceCents     Int      @default(0)
+  playbookLimit  Int
+  userLimit        Int
+  description      String?
+  sortOrder        Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  companies Company[]
+}
+
+enum PlanSlug {
+  FREE
+  STANDARD
+  PREMIUM
+}
+
+// --- Company & isolation -------------------------------------------------------
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  /// Used to match industry-tagged templates; "generic" or a shared taxonomy string.
+  industry  String
+
+  planId String
+  plan   Plan   @relation(fields: [planId], references: [id])
+
+  /// Snapshot at assignment / upgrade time — grandfathered when Plan rows change.
+  effectivePlaybookLimit Int
+  effectiveUserLimit     Int
+
+  onboardingCompletedAt DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  memberships    CompanyMembership[]
+  playbookFlags  PlaybookFlag[]
+  approvalTeams  ApprovalTeam[]
+  playbooks      Playbook[]
+  invitations    Invitation[]
+}
+
+enum CompanyRole {
+  COMPANY_ADMIN
+  EDITOR
+  VIEWER
+}
+
+model CompanyMembership {
+  id        String      @id @default(cuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      CompanyRole
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  @@unique([companyId, userId])
+  @@index([userId])
+}
+
+// --- Company-scoped playbook flags (seed defaults per company) ---------------
+
+model PlaybookFlag {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  colorHex  String
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  playbooks Playbook[]
+
+  @@index([companyId])
+}
+
+// --- Company-scoped approval teams -------------------------------------------
+
+model ApprovalTeam {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  actionApprovals ActionStepApproval[]
+
+  @@index([companyId])
+}
+
+// --- Playbooks ---------------------------------------------------------------
+
+model Playbook {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title     String
+
+  /// Event block heading (initialized from title; editable in builder).
+  eventTitle String
+
+  flagId String?
+  flag   PlaybookFlag? @relation(fields: [flagId], references: [id], onDelete: SetNull)
+
+  /// Free-tier inactivity tracking (auto-delete after 30 days — enforce in worker).
+  lastActivityAt DateTime @default(now())
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  deletedAt      DateTime?
+
+  /// Audit: master template used to create this copy (if any).
+  createdFromTemplateId String?
+  createdFromTemplate   Template? @relation(fields: [createdFromTemplateId], references: [id], onDelete: SetNull)
+
+  nodes    PlaybookNode[]
+  summary  PostIncidentSummary?
+
+  @@index([companyId])
+  @@index([companyId, deletedAt])
+  @@index([lastActivityAt])
+}
+
+enum PlaybookNodeType {
+  EVENT
+  QUESTION
+  BRANCH
+  ACTION_STEP
+}
+
+/// Tree: single EVENT root (parentId null); QUESTION under EVENT or BRANCH;
+/// BRANCH under QUESTION; ACTION_STEP under BRANCH (or under BRANCH after reorder rules — app validates).
+model PlaybookNode {
+  id         String           @id @default(cuid())
+  playbookId String
+  playbook   Playbook         @relation(fields: [playbookId], references: [id], onDelete: Cascade)
+  parentId   String?
+  parent     PlaybookNode?    @relation("PlaybookNodeTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children   PlaybookNode[]   @relation("PlaybookNodeTree")
+  nodeType   PlaybookNodeType
+  /// Sibling order under the same parent.
+  sortOrder  Int              @default(0)
+
+  /// EVENT: display title. QUESTION: prompt. BRANCH: branch label. ACTION_STEP: step title.
+  title      String           @default("")
+  /// Rich text (TipTap/ProseMirror JSON or HTML — app convention).
+  bodyRich   String?          @db.Text
+
+  /// ACTION_STEP only: show approval team checkboxes.
+  needApprovals Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  actionApprovals ActionStepApproval[]
+
+  @@index([playbookId])
+  @@index([playbookId, parentId])
+}
+
+/// One row per team per action step when `needApprovals` is true (app creates rows for all teams).
+model ActionStepApproval {
+  id             String       @id @default(cuid())
+  playbookNodeId String
+  playbookNode   PlaybookNode @relation(fields: [playbookNodeId], references: [id], onDelete: Cascade)
+  teamId         String
+  team           ApprovalTeam @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  isApproved       Boolean   @default(false)
+  approvedAt       DateTime?
+  approvedByUserId String?
+  approvedBy       User?     @relation("ApprovalRecordedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([playbookNodeId, teamId])
+  @@index([teamId])
+}
+
+// --- Post-incident summary (one per playbook) --------------------------------
+
+model PostIncidentSummary {
+  id          String   @id @default(cuid())
+  playbookId  String   @unique
+  playbook    Playbook @relation(fields: [playbookId], references: [id], onDelete: Cascade)
+
+  whatHappened       String @db.Text
+  timeline           String @db.Text
+  communicationsSent String @db.Text
+  lessonsLearned     String @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// --- Super-admin templates (master copies; companies get deep copies) ---------
+
+model Template {
+  id         String   @id @default(cuid())
+  name       String
+  /// "GENERIC" or same vocabulary as `Company.industry` for matching.
+  industry   String
+  /// Optional subtype label in the template manager (e.g. "CEO Statement").
+  typeLabel  String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  nodes     TemplateNode[]
+  playbooks Playbook[]
+}
+
+model TemplateNode {
+  id         String           @id @default(cuid())
+  templateId String
+  template   Template         @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  parentId   String?
+  parent     TemplateNode?    @relation("TemplateNodeTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children   TemplateNode[]   @relation("TemplateNodeTree")
+  nodeType   PlaybookNodeType
+  sortOrder  Int              @default(0)
+  title      String           @default("")
+  bodyRich   String?          @db.Text
+  needApprovals Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([templateId])
+  @@index([templateId, parentId])
+}
+
+// --- Invitations (Settings → invite users) -----------------------------------
+
+model Invitation {
+  id        String      @id @default(cuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  email     String
+  role      CompanyRole
+  token     String      @unique
+  expiresAt DateTime
+
+  invitedByUserId String?
+  invitedBy       User?   @relation("InvitationInvitedBy", fields: [invitedByUserId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([companyId])
+  @@index([email])
+}
