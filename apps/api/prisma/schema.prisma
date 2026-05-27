@@ -1,4 +1,4 @@
-// CrisisComms — PostgreSQL schema (Prisma)
+// CrisisComs — PostgreSQL schema (Prisma)
 // -----------------------------------------------------------------------------
 // Payments: No processor yet. Plan assignment is manual / in-app until Stripe
 // is integrated. Hook points:
@@ -17,13 +17,13 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// --- Auth (Clerk or Supabase) ------------------------------------------------
-// Store a stable link to the identity provider user. Wire either Clerk's
-// `sub` or Supabase `user.id` into `externalAuthId` (unique).
+// --- Auth (Supabase Auth) -----------------------------------------------------
+// `externalAuthId` stores Supabase Auth `user.id` (UUID). Company membership
+// lives only in this database (`CompanyMembership`).
 
 model User {
   id              String   @id @default(cuid())
-  externalAuthId  String   @unique // Clerk user ID or Supabase auth user UUID
+  externalAuthId  String   @unique // Supabase Auth user.id
   email           String
   name            String?
   imageUrl        String?

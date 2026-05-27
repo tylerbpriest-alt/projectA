@@ -1,4 +1,4 @@
-# CrisisComms database schema
+# CrisisComs database schema
 
 Prisma schema: `apps/api/prisma/schema.prisma`.
 
@@ -6,9 +6,9 @@ Prisma schema: `apps/api/prisma/schema.prisma`.
 
 | Area | Models | Notes |
 |------|--------|------|
-| Auth | `User` | `externalAuthId` holds Clerk `sub` or Supabase `user.id`. `isSuperAdmin` gates the platform owner. |
+| Auth | `User` | `externalAuthId` stores **Supabase Auth** `user.id`. `isSuperAdmin` gates the platform owner (compare email to `SUPER_ADMIN_EMAIL` in app). |
 | Plans | `Plan` | Super Admin edits rows (`slug` FREE / STANDARD / PREMIUM). **Stripe later:** sync price and limits from Stripe Products/Prices or mirror checkout. |
-| Tenancy | `Company`, `CompanyMembership` | All customer data is scoped by `companyId`. Roles: `COMPANY_ADMIN`, `EDITOR`, `VIEWER`. |
+| Tenancy | `Company`, `CompanyMembership` | **Single source of truth** for org membership in Postgres. Roles: `COMPANY_ADMIN`, `EDITOR`, `VIEWER`. |
 | Playbook metadata | `Playbook`, `PlaybookFlag` | Company-scoped flags; new playbooks point at the seeded “Needs Approval” flag. |
 | Builder tree | `PlaybookNode` | Adjacency list + `nodeType` (`EVENT`, `QUESTION`, `BRANCH`, `ACTION_STEP`). Rich text in `bodyRich`. |
 | Step approvals | `ActionStepApproval` | Rows per `(action node, approval team)` when `needApprovals` is true. **“Approval Needed” / “Approved”** step badges are **computed in the app** from these rows (not stored columns). |
